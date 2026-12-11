@@ -21,6 +21,7 @@
  *         Windows      gcc -O2 -std=c11 -o uncreate-server.exe uncreate-server.c -lws2_32
  * [ @Claude | 23.10.2026 ]
  * edited [ @Claude | 23.10.2026 ]
+ * updated [ @Proxiom | 11.12.2026 ]
  */
 
 #ifdef _WIN32
@@ -69,6 +70,9 @@ enum {
 	MAX_HEAD = 16 * 1024,
 	MAX_NAME = 32,
 	MAX_CAM = 160,
+	MAX_CURSOR_DOCS = 12,
+	MAX_CURSOR_ID = 96,
+	MAX_PRESENCE_BODY = 8192,
 	MAX_CHUNKS = 1 << 16,
 	POLL_MAX_WAIT_S = 25,
 };
@@ -79,6 +83,7 @@ enum {
 #define SNAP_WANT_BATCHES ((size_t)20000)          /* fresh snapshot             */
 #define CLIENT_TTL_MS ((uint64_t)45 * 1000)
 #define CAM_TTL_MS ((uint64_t)6 * 1000) /* a camera not refreshed this long is hidden */
+#define CURSOR_TTL_MS ((uint64_t)6 * 1000) /* open-script cursor state is ephemeral */
 #define IDLE_TTL_MS ((uint64_t)90 * 1000)
 #define READ_TTL_MS ((uint64_t)600 * 1000) /* slow uploads of big chunks         */
 #define WRITE_TTL_MS ((uint64_t)600 * 1000) /* slow downloads of big replies     */
@@ -294,12 +299,20 @@ typedef struct {
 static_assert(sizeof(Batch) == 24, "Batch is bulk storage: keep it 24 bytes");
 
 typedef struct {
+	char script[MAX_CURSOR_ID + 1];
+	uint32_t line, character, anchor_line, anchor_character;
+} Cursor;
+
+typedef struct {
 	uint64_t last_seen_ms;
 	uint64_t acked; /* `since` of the client's latest poll: it has applied all <= acked */
 	uint32_t id;    /* 0 = free slot */
 	char name[MAX_NAME + 1];
 	char cam[MAX_CAM + 1]; /* latest camera as a JSON number array, "" = unknown */
 	uint64_t cam_ms;       /* when cam was last refreshed */
+	Cursor cursors[MAX_CURSOR_DOCS];
+	uint32_t cursor_count;
+	uint64_t cursor_ms;
 } Client;
 
 typedef struct {
@@ -344,8 +357,8 @@ static bool meta_save(void) {
 	char path[600], text[256];
 	path_join(path, sizeof path, "meta.txt");
 	int n = snprintf(text, sizeof text,
-		"uncreate 1\nsnap_rev %" PRIu64 "\nchunks %u\nlog_start %" PRIu64 "\nhas_snap %d\n",
-		S.snap_rev, S.snap_chunks, S.log_start, S.has_snap ? 1 : 0);
+		"uncreate 1\nsnap_rev %" PRIu64 "\nchunks %u\nlog_start %" PRIu64 "\nhas_snap %d\nnext_client_id %u\n",
+		S.snap_rev, S.snap_chunks, S.log_start, S.has_snap ? 1 : 0, S.next_client_id);
 	return file_write_atomic(path, text, (size_t)n);
 }
 
@@ -355,17 +368,19 @@ static void meta_load(void) {
 	FILE *f = fopen(path, "rb");
 	if (!f) return;
 	char magic[16] = "";
-	unsigned long long snap = 0, start = 0;
+	unsigned long long snap = 0, start = 0, next_client = 0;
 	unsigned chunks = 0;
 	int has = 0;
-	/* "rbxsync" is the format tag written before the project was renamed. */
-	if (fscanf(f, "%15s 1\nsnap_rev %llu\nchunks %u\nlog_start %llu\nhas_snap %d", magic, &snap, &chunks, &start,
-		    &has) == 5 &&
-		(!strcmp(magic, "uncreate") || !strcmp(magic, "rbxsync"))) {
+	/* "rbxsync" is the format tag written before the project was renamed.
+	 * next_client_id is optional for metadata written by older versions. */
+	int fields = fscanf(f, "%15s 1\nsnap_rev %llu\nchunks %u\nlog_start %llu\nhas_snap %d\nnext_client_id %llu", magic, &snap, &chunks, &start,
+		    &has, &next_client);
+	if (fields >= 5 && (!strcmp(magic, "uncreate") || !strcmp(magic, "rbxsync"))) {
 		S.snap_rev = snap;
 		S.snap_chunks = chunks;
 		S.log_start = start;
 		S.has_snap = has != 0;
+		if (fields == 6 && next_client <= UINT32_MAX) S.next_client_id = (uint32_t)next_client;
 	}
 	fclose(f);
 }
@@ -447,13 +462,27 @@ static bool log_load(void) {
 	return S.log_fp != NULL;
 }
 
-/* Appends one batch to memory and disk. The fflush is the durability point. */
+/* Appends one batch and acknowledges it only after the log write and fflush
+ * succeed. On failure, roll back memory and rebuild the on-disk log without
+ * the unacknowledged tail so later appends cannot hide behind a torn record. */
 static uint64_t log_append(uint32_t client, const char *d, size_t len) {
-	if (len > UINT32_MAX) return 0;
-	uint64_t rev = ++S.rev;
+	if (len > UINT32_MAX || !S.log_fp || S.rev == UINT64_MAX) return 0;
+	uint64_t rev = S.rev + 1;
+	size_t old_blob_len = S.blob.len, old_batch_count = S.nbatches;
 	batch_push(rev, client, d, (uint32_t)len);
-	if (!S.log_fp || !log_write_record(S.log_fp, &S.batches[S.nbatches - 1]) || fflush(S.log_fp) != 0)
+	bool ok = log_write_record(S.log_fp, &S.batches[S.nbatches - 1]) && fflush(S.log_fp) == 0;
+	if (!ok) {
 		fprintf(stderr, "uncreate-server: WARNING: failed to persist rev %" PRIu64 "\n", rev);
+		S.nbatches = old_batch_count;
+		S.blob.len = old_blob_len;
+		if (!log_rewrite()) {
+			fprintf(stderr, "uncreate-server: ERROR: could not repair ops.log after failed append\n");
+			if (S.log_fp) fclose(S.log_fp);
+			S.log_fp = NULL; /* fail closed: never append after a possibly torn tail */
+		}
+		return 0;
+	}
+	S.rev = rev;
 	return rev;
 }
 
@@ -674,9 +703,21 @@ static void peers_json(Buf *b) {
 		buf_printf(b, "%s{\"id\":%u,\"name\":\"", first ? "" : ",", cl->id);
 		buf_json_str(b, cl->name);
 		buf_puts(b, "\"");
-		if (cl->cam[0] && elapsed(now_ms(), cl->cam_ms) <= CAM_TTL_MS) {
+		uint64_t now = now_ms();
+		if (cl->cam[0] && elapsed(now, cl->cam_ms) <= CAM_TTL_MS) {
 			buf_puts(b, ",\"cam\":");
 			buf_puts(b, cl->cam); /* validated as a numeric array on the way in */
+		}
+		if (cl->cursor_count && elapsed(now, cl->cursor_ms) <= CURSOR_TTL_MS) {
+			buf_puts(b, ",\"cursors\":[");
+			for (uint32_t j = 0; j < cl->cursor_count; j++) {
+				const Cursor *cur = &cl->cursors[j];
+				buf_printf(b, "%s{\"script\":\"", j ? "," : "");
+				buf_json_str(b, cur->script);
+				buf_printf(b, "\",\"line\":%u,\"character\":%u,\"anchorLine\":%u,\"anchorCharacter\":%u}",
+					cur->line, cur->character, cur->anchor_line, cur->anchor_character);
+			}
+			buf_puts(b, "]");
 		}
 		buf_puts(b, "}");
 		first = false;
@@ -764,14 +805,27 @@ static void h_hello(Conn *c, const Req *r) {
 		conn_error(c, 409, "server full");
 		return;
 	}
-	/* A joiner loads the current snapshot, so it never needs batches at or
-	 * below snap_rev: that is a safe compaction floor until it first polls. */
-	*slot = (Client){.id = ++S.next_client_id, .last_seen_ms = now_ms(), .acked = S.has_snap ? S.snap_rev : S.log_start};
+	/* Client ids also author text-CRDT nodes. Persist the counter before
+	 * handing an id to a client, or a restart after log compaction could
+	 * reuse an author id that exists only in the opaque snapshot. */
+	if (S.next_client_id == UINT32_MAX) {
+		conn_error(c, 503, "client id space exhausted");
+		return;
+	}
+	uint32_t client_id = S.next_client_id + 1;
+	*slot = (Client){.id = client_id, .last_seen_ms = now_ms(), .acked = S.has_snap ? S.snap_rev : S.log_start};
 	sanitize_name(slot->name, raw);
+	S.next_client_id = client_id;
+	if (!meta_save()) {
+		S.next_client_id = client_id - 1;
+		*slot = (Client){0};
+		conn_error(c, 500, "could not persist client id");
+		return;
+	}
 	printf("[+] %s (#%u) joined\n", slot->name, slot->id);
 	Buf b = {0};
 	buf_printf(&b,
-		"{\"proto\":1,\"client\":%u,\"rev\":%" PRIu64 ",\"snapRev\":%" PRIu64 ",\"logStart\":%" PRIu64
+		"{\"proto\":2,\"client\":%u,\"rev\":%" PRIu64 ",\"snapRev\":%" PRIu64 ",\"logStart\":%" PRIu64
 		",\"hasSnap\":%s,\"project\":\"",
 		slot->id, S.rev, S.snap_rev, S.log_start, S.has_snap ? "true" : "false");
 	buf_json_str(&b, S.name);
@@ -843,6 +897,10 @@ static void h_ops(Conn *c, const Req *r) {
 	}
 	cl->last_seen_ms = now_ms();
 	uint64_t rev = log_append(cl->id, r->body, r->body_len);
+	if (!rev) {
+		conn_error(c, 500, "could not persist changes");
+		return;
+	}
 	Buf b = {0};
 	buf_printf(&b, "{\"rev\":%" PRIu64 "}", rev);
 	conn_json(c, 200, &b);
@@ -865,8 +923,99 @@ static bool cam_valid(const char *d, size_t n) {
 	return true;
 }
 
-/* Stores the caller's camera and answers with everyone's: one request does
- * both directions, so presence costs each client one call per tick. */
+static bool cursor_id_valid(const char *text, size_t len) {
+	if (!len || len > MAX_CURSOR_ID) return false;
+	for (size_t i = 0; i < len; i++) {
+		unsigned char ch = (unsigned char)text[i];
+		if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			  ch == '.' || ch == '_' || ch == '-')) return false;
+	}
+	return true;
+}
+
+static bool cursor_number(const char *text, size_t len, uint32_t *out) {
+	if (!len) return false;
+	uint32_t value = 0;
+	for (size_t i = 0; i < len; i++) {
+		if (text[i] < '0' || text[i] > '9') return false;
+		unsigned digit = (unsigned)(text[i] - '0');
+		if (value > (1000000u - digit) / 10u) return false;
+		value = value * 10u + digit;
+	}
+	if (!value) return false;
+	*out = value;
+	return true;
+}
+
+static bool cursor_parse_row(Cursor *out, const char *row, size_t len) {
+	const char *field[5];
+	size_t size[5];
+	size_t field_index = 0, start = 0;
+	for (size_t i = 0; i <= len; i++) {
+		if (i == len || row[i] == '|') {
+			if (field_index >= 5) return false;
+			field[field_index] = row + start;
+			size[field_index] = i - start;
+			field_index++;
+			start = i + 1;
+		}
+	}
+	if (field_index != 5 || !cursor_id_valid(field[0], size[0])) return false;
+	Cursor value = {0};
+	memcpy(value.script, field[0], size[0]);
+	if (!cursor_number(field[1], size[1], &value.line) || !cursor_number(field[2], size[2], &value.character) ||
+		!cursor_number(field[3], size[3], &value.anchor_line) || !cursor_number(field[4], size[4], &value.anchor_character)) return false;
+	*out = value;
+	return true;
+}
+
+/* Presence body framing: camera JSON on line one, followed by up to twelve
+ * `scriptId|line|character|anchorLine|anchorCharacter` records. This parser
+ * accepts legacy camera-only clients too; cursor text is never logged. */
+static void presence_update(Client *cl, const Req *r, uint64_t now) {
+	if (r->body_len == 0) {
+		cl->cam[0] = 0;
+		cl->cursor_count = 0;
+		cl->cursor_ms = now;
+		return;
+	}
+	const char *newline = memchr(r->body, '\n', r->body_len);
+	size_t camera_len = newline ? (size_t)(newline - r->body) : r->body_len;
+	if (camera_len == 0) {
+		cl->cam[0] = 0;
+	} else if (cam_valid(r->body, camera_len)) {
+		memcpy(cl->cam, r->body, camera_len);
+		cl->cam[camera_len] = 0;
+		cl->cam_ms = now;
+	} else if (!newline) {
+		return; /* preserve the last valid camera on malformed legacy input */
+	}
+	if (!newline) {
+		cl->cursor_count = 0;
+		cl->cursor_ms = now;
+		return;
+	}
+	cl->cursor_count = 0;
+	cl->cursor_ms = now;
+	size_t cursor_len = r->body_len - camera_len - 1;
+	if (cursor_len > MAX_PRESENCE_BODY) return;
+	char rows[MAX_PRESENCE_BODY + 1];
+	memcpy(rows, newline + 1, cursor_len);
+	rows[cursor_len] = 0;
+	char *row = rows;
+	while (*row && cl->cursor_count < MAX_CURSOR_DOCS) {
+		char *end = strchr(row, '\n');
+		if (end) *end = 0;
+		size_t len = strlen(row);
+		Cursor parsed;
+		if (len && cursor_parse_row(&parsed, row, len)) cl->cursors[cl->cursor_count++] = parsed;
+		if (!end) break;
+		row = end + 1;
+	}
+}
+
+/* Stores the caller's camera and editor selections, and answers with
+ * everyone's current presence: no extra request is needed for script cursors. */
 static void h_presence(Conn *c, const Req *r) {
 	uint64_t id = 0;
 	Client *cl = q_u64(r->query, "client", &id) ? client_find((uint32_t)id) : NULL;
@@ -875,12 +1024,7 @@ static void h_presence(Conn *c, const Req *r) {
 		return;
 	}
 	cl->last_seen_ms = now_ms();
-	if (r->body_len == 0) cl->cam[0] = 0;
-	else if (cam_valid(r->body, r->body_len)) {
-		memcpy(cl->cam, r->body, r->body_len);
-		cl->cam[r->body_len] = 0;
-		cl->cam_ms = cl->last_seen_ms;
-	}
+	presence_update(cl, r, cl->last_seen_ms);
 	Buf b = {0};
 	buf_puts(&b, "{\"peers\":");
 	peers_json(&b);
@@ -907,6 +1051,10 @@ static void h_import(Conn *c, const Req *r) {
 	buf_puts(&p, "\"}]");
 	uint64_t rev = log_append(0, p.p, p.len);
 	buf_free(&p);
+	if (!rev) {
+		conn_error(c, 500, "could not persist import");
+		return;
+	}
 	printf("[i] imported %zu bytes into %s as rev %" PRIu64 "\n", r->body_len, into, rev);
 	Buf b = {0};
 	buf_printf(&b, "{\"rev\":%" PRIu64 "}", rev);
@@ -1068,7 +1216,7 @@ static void h_snap_commit(Conn *c, const Req *r) {
 
 	/* Promote: rename stage -> snap_<base>, flip meta, then delete the old
 	 * snapshot. A crash at any point leaves meta pointing at a complete dir. */
-	uint64_t base = S.stage_base, old_rev = S.snap_rev;
+	uint64_t base = S.stage_base, old_rev = S.snap_rev, old_log_start = S.log_start;
 	uint32_t old_chunks = S.snap_chunks;
 	bool had = S.has_snap;
 	char ndir[520];
@@ -1089,7 +1237,17 @@ static void h_snap_commit(Conn *c, const Req *r) {
 		if (S.clients[i].id && S.clients[i].acked < cut) cut = S.clients[i].acked;
 	if (cut < S.log_start) cut = S.log_start;
 	S.log_start = cut;
-	if (!meta_save()) fprintf(stderr, "uncreate-server: WARNING: meta.txt write failed\n");
+	if (!meta_save()) {
+		/* Keep the previous metadata, snapshot and log authoritative; remove
+		 * the promoted directory so the failed upload is safe to retry. */
+		S.snap_rev = old_rev;
+		S.snap_chunks = old_chunks;
+		S.has_snap = had;
+		S.log_start = old_log_start;
+		snap_remove(base, (uint32_t)chunks);
+		conn_error(c, 500, "metadata write failed");
+		return;
+	}
 	log_truncate(cut);
 
 	if (had) snap_remove(old_rev, old_chunks);
