@@ -74,6 +74,20 @@
    "filePaths": [
     "src/Strings.luau"
    ]
+  },
+  {
+   "name": "TextSync",
+   "className": "ModuleScript",
+   "filePaths": [
+    "src/TextSync.luau"
+   ]
+  },
+  {
+   "name": "TerrainSync",
+   "className": "ModuleScript",
+   "filePaths": [
+    "src/TerrainSync.luau"
+   ]
   }
  ]
 }
