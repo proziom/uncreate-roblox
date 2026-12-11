@@ -172,11 +172,19 @@ local Vector2 = {
 		return { X = x, Y = y }
 	end,
 }
+local Region3 = {
+	new = function(min, max)
+		return { Min = min, Max = max }
+	end,
+}
 
 local EnumItemMeta = {}
 EnumItemMeta.__tostring = function(e)
 	return "Enum." .. tostring(e.EnumType) .. "." .. e.Name
 end
+local KNOWN_ENUM_VALUES = {
+	Material = { Air = 0, Grass = 1, Ground = 2, Rock = 3, Sand = 4, Water = 5, Mud = 6, Snow = 7 },
+}
 local Enum = setmetatable({}, {
 	__index = function(enums, typeName)
 		local enumType = setmetatable({}, {
@@ -186,7 +194,29 @@ local Enum = setmetatable({}, {
 		})
 		local items = setmetatable({}, {
 			__index = function(t, name)
-				local item = setmetatable({ Name = name, EnumType = enumType }, EnumItemMeta)
+				if name == "GetEnumItems" then
+					return function()
+						local all = {}
+					for itemName in (KNOWN_ENUM_VALUES[typeName] or {}) do
+						table.insert(all, t[itemName])
+					end
+					for itemName, item in t do
+						if type(itemName) == "string" and type(item) == "table" and not table.find(all, item) then
+							table.insert(all, item)
+						end
+					end
+					table.sort(all, function(a, b)
+						return a.Value < b.Value
+					end)
+					return all
+				end
+				end
+				local values = KNOWN_ENUM_VALUES[typeName] or {}
+				local value = values[name]
+				if value == nil then
+					value = #values + 1
+				end
+				local item = setmetatable({ Name = name, EnumType = enumType, Value = value }, EnumItemMeta)
 				rawset(t, name, item)
 				return item
 			end,
@@ -658,6 +688,111 @@ end
 function methods.GetService(self, name)
 	return self._services[name]
 end
+
+local function voxelKey(x, y, z)
+	return ("%d,%d,%d"):format(x, y, z)
+end
+
+local function voxelArray(sx, sy, sz, initial)
+	local data = table.create(sx)
+	for x = 1, sx do
+		local plane = table.create(sy)
+		for y = 1, sy do
+			plane[y] = table.create(sz, initial)
+		end
+		data[x] = plane
+	end
+	data.Size = Vector3.new(sx, sy, sz)
+	return data
+end
+
+function methods.ReadVoxelChannels(self, region, resolution, _channelIds)
+	assert(resolution == 4, "mock Terrain only supports 4-stud cells")
+	local x0, y0, z0 = math.floor(region.Min.X / 4), math.floor(region.Min.Y / 4), math.floor(region.Min.Z / 4)
+	local x1, y1, z1 = math.floor(region.Max.X / 4), math.floor(region.Max.Y / 4), math.floor(region.Max.Z / 4)
+	local sx, sy, sz = x1 - x0, y1 - y0, z1 - z0
+	local materials = voxelArray(sx, sy, sz, Enum.Material.Air)
+	local solid = voxelArray(sx, sy, sz, 0)
+	local liquid = voxelArray(sx, sy, sz, 0)
+	for x = 1, sx do
+		for y = 1, sy do
+			for z = 1, sz do
+				local voxel = self._voxels[voxelKey(x0 + x - 1, y0 + y - 1, z0 + z - 1)]
+				if voxel then
+					materials[x][y][z] = voxel.material
+					solid[x][y][z] = voxel.solid
+					liquid[x][y][z] = voxel.liquid
+				end
+			end
+		end
+	end
+	return { SolidMaterial = materials, SolidOccupancy = solid, LiquidOccupancy = liquid }
+end
+
+function methods.WriteVoxelChannels(self, region, resolution, channels)
+	assert(resolution == 4, "mock Terrain only supports 4-stud cells")
+	local x0, y0, z0 = math.floor(region.Min.X / 4), math.floor(region.Min.Y / 4), math.floor(region.Min.Z / 4)
+	local x1, y1, z1 = math.floor(region.Max.X / 4), math.floor(region.Max.Y / 4), math.floor(region.Max.Z / 4)
+	for x = 1, x1 - x0 do
+		for y = 1, y1 - y0 do
+			for z = 1, z1 - z0 do
+				local material = channels.SolidMaterial[x][y][z] or Enum.Material.Air
+				local solid = channels.SolidOccupancy[x][y][z] or 0
+				local liquid = channels.LiquidOccupancy[x][y][z] or 0
+				local key = voxelKey(x0 + x - 1, y0 + y - 1, z0 + z - 1)
+				if material == Enum.Material.Air and solid <= 0 and liquid <= 0 then
+					self._voxels[key] = nil
+				else
+					self._voxels[key] = { material = material, solid = solid, liquid = liquid }
+				end
+			end
+		end
+	end
+end
+
+function methods.FillRegion(self, region, resolution, material)
+	assert(resolution == 4, "mock Terrain only supports 4-stud cells")
+	local x0, y0, z0 = math.floor(region.Min.X / 4), math.floor(region.Min.Y / 4), math.floor(region.Min.Z / 4)
+	local x1, y1, z1 = math.floor(region.Max.X / 4), math.floor(region.Max.Y / 4), math.floor(region.Max.Z / 4)
+	for x = x0, x1 - 1 do
+		for y = y0, y1 - 1 do
+			for z = z0, z1 - 1 do
+				local key = voxelKey(x, y, z)
+				if material == Enum.Material.Air then
+					self._voxels[key] = nil
+				else
+					self._voxels[key] = { material = material, solid = 1, liquid = 0 }
+				end
+			end
+		end
+	end
+end
+
+function methods.SetCell(self, x, y, z, material, solid, liquid)
+	local key = voxelKey(x, y, z)
+	if material == Enum.Material.Air and (solid or 0) <= 0 and (liquid or 0) <= 0 then
+		self._voxels[key] = nil
+	else
+		self._voxels[key] = { material = material, solid = solid or 0, liquid = liquid or 0 }
+	end
+end
+
+function methods.GetCell(self, x, y, z)
+	local voxel = self._voxels[voxelKey(x, y, z)]
+	if voxel then
+		return voxel.material, voxel.solid, voxel.liquid
+	end
+	return Enum.Material.Air, 0, 0
+end
+
+function methods.CountCells(self)
+	local count = 0
+	for _ in self._voxels do
+		count += 1
+	end
+	return count
+end
+
 function methods.ClearAllChildren(self)
 	for _, c in table.clone(self._children) do
 		methods.Destroy(c)
@@ -839,6 +974,18 @@ local SERVICES = {
 	"Teams",
 }
 
+local function endPosition(text)
+	local lastNewline = 0
+	local line = 1
+	for index = 1, #text do
+		if string.byte(text, index) == 10 then
+			line += 1
+			lastNewline = index
+		end
+	end
+	return { line = line, character = #text - lastNewline + 1 }
+end
+
 function M.newGame(clientName)
 	local game = new("DataModel")
 	game._props.Name = clientName
@@ -853,6 +1000,7 @@ function M.newGame(clientName)
 	local ws = game._services.Workspace
 	local terrain = new("Terrain")
 	terrain._props.Name = "Terrain"
+	rawset(terrain, "_voxels", {})
 	setParent(terrain, ws)
 	local cam = new("Camera")
 	cam._props.Name = "Camera"
@@ -868,6 +1016,10 @@ function M.newGame(clientName)
 	end
 
 	local textChanged = Signal.new()
+	local textOpened = Signal.new()
+	local textClosed = Signal.new()
+	local documents = {}
+	local scriptEditor = { _documents = documents }
 	game._services.HttpService = {
 		RequestAsync = function(_, o)
 			local r = net.request({ url = o.Url, method = o.Method, headers = o.Headers, body = o.Body })
@@ -916,15 +1068,34 @@ function M.newGame(clientName)
 			return deserialize(buf)
 		end,
 	}
-	game._services.ScriptEditorService = {
-		GetEditorSource = function(_, s)
-			return s.Source
-		end,
-		UpdateSourceAsync = function(_, s, fn)
-			s.Source = fn(s.Source)
-		end,
-		TextDocumentDidChange = textChanged,
-	}
+	function scriptEditor.GetEditorSource(_, s)
+		for _, doc in documents do
+			if doc._script == s then
+				return doc._text
+			end
+		end
+		return s.Source
+	end
+	function scriptEditor.UpdateSourceAsync(_, s, fn)
+		local updated = fn(s.Source)
+		s.Source = updated
+		for _, doc in documents do
+			if doc._script == s and doc._text ~= updated then
+				local old = doc._text
+				doc._text = updated
+				textChanged:Fire(doc, {
+					{ range = { start = { line = 1, character = 1 }, ["end"] = endPosition(old) }, text = updated },
+				})
+			end
+		end
+	end
+	function scriptEditor.GetScriptDocuments()
+		return table.clone(documents)
+	end
+	scriptEditor.TextDocumentDidChange = textChanged
+	scriptEditor.TextDocumentDidOpen = textOpened
+	scriptEditor.TextDocumentDidClose = textClosed
+	game._services.ScriptEditorService = scriptEditor
 	game._services.ChangeHistoryService = { ResetWaypoints = function() end }
 	local cs = { _known = {}, _added = {}, _removed = {}, TagAdded = Signal.new() }
 	function cs.GetAllTags(self)
@@ -971,13 +1142,91 @@ function M.newGame(clientName)
 			heartbeat:Fire(1 / 30)
 		end
 	end)
-	game._services.RunService = {
-		Heartbeat = heartbeat,
-		IsEdit = function()
-			return true
-		end,
-	}
+	local runService = { Heartbeat = heartbeat, _isEdit = true }
+	function runService.IsEdit(self)
+		return self._isEdit
+	end
+	game._services.RunService = runService
 	return game
+end
+
+local function positionOffset(text, line, character)
+	line = math.max(1, math.floor(line))
+	character = math.max(1, math.floor(character))
+	local currentLine, lineStart = 1, 1
+	for index = 1, #text do
+		if currentLine >= line then
+			break
+		end
+		if string.byte(text, index) == 10 then
+			currentLine += 1
+			lineStart = index + 1
+		end
+	end
+	if currentLine < line then
+		return #text
+	end
+	local newline = string.find(text, "\n", lineStart, true)
+	local lineEnd = newline or (#text + 1)
+	return math.clamp(lineStart + character - 2, lineStart - 1, lineEnd - 1)
+end
+
+local function fullReplacement(oldText, newText)
+	return {
+		{
+			range = { start = { line = 1, character = 1 }, ["end"] = endPosition(oldText) },
+			text = newText,
+		},
+	}
+end
+
+function M.openScriptDocument(game, script)
+	local service = game._services.ScriptEditorService
+	local doc = {
+		_game = game,
+		_script = script,
+		_text = service:GetEditorSource(script),
+	}
+	function doc.IsCommandBar()
+		return false
+	end
+	function doc.GetScript(self)
+		return self._script
+	end
+	function doc.GetText(self)
+		return self._text
+	end
+	function doc.EditTextAsync(self, newText, startLine, startCharacter, endLine, endCharacter)
+		local old = self._text
+		local startOffset = positionOffset(old, startLine, startCharacter)
+		local endOffset = positionOffset(old, endLine, endCharacter)
+		if endOffset < startOffset then
+			return false, "invalid replacement range"
+		end
+		local updated = string.sub(old, 1, startOffset) .. newText .. string.sub(old, endOffset + 1)
+		self._text = updated
+		self._script.Source = updated
+		self._game._services.ScriptEditorService.TextDocumentDidChange:Fire(self, {
+			{ range = { start = { line = startLine, character = startCharacter }, ["end"] = { line = endLine, character = endCharacter } }, text = newText },
+		})
+		return true, nil
+	end
+	table.insert(service._documents, doc)
+	service.TextDocumentDidOpen:Fire(doc)
+	return doc
+end
+
+function M.editScriptDocument(doc, newText, changes)
+	local old = doc._text
+	doc._text = newText
+	doc._script.Source = newText
+	doc._game._services.ScriptEditorService.TextDocumentDidChange:Fire(doc, changes or fullReplacement(old, newText))
+end
+
+function M.closeScriptDocument(doc)
+	local service = doc._game._services.ScriptEditorService
+	service.TextDocumentDidClose:Fire(doc)
+	table.remove(service._documents, table.find(service._documents, doc))
 end
 
 M.Instance = {
@@ -995,6 +1244,7 @@ M.Color3 = Color3
 M.UDim2 = UDim2
 M.TweenInfo = TweenInfo
 M.Vector2 = Vector2
+M.Region3 = Region3
 M.Enum = Enum
 M.typeof = mockTypeof
 M.task = task
