@@ -22,6 +22,7 @@ local Net = require(script.Parent.Net)
 local Registry = require(script.Parent.Registry)
 local Schema = require(script.Parent.Schema)
 local Strings = require(script.Parent.Strings)
+local TerrainSync = require(script.Parent.TerrainSync)
 local Types = require(script.Parent.Types)
 
 local GROUP_INSTANCES = 4000 -- instances per serialized chunk
@@ -34,8 +35,11 @@ local Snapshot = {}
 
 -- Root properties into the manifest; synced children into groups, one
 -- rbxm chunk each. Also ids anything not registered yet.
-function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver): (Types.Manifest, { Group })
-	local manifest: Types.Manifest = { v = 1, roots = {}, chunks = {}, refs = {} }
+function Snapshot.Plan(reg: Registry.Registry, resolver: Codec.Resolver, terrainBounds: TerrainSync.Bounds?): (Types.Manifest, { Group })
+	local manifest: Types.Manifest = { v = 2, roots = {}, chunks = {}, refs = {}, texts = {} }
+	if terrainBounds then
+		manifest.terrain = { bounds = TerrainSync.ToWire(terrainBounds), chunks = {} }
+	end
 	local groups: { Group } = {}
 	for _, rootId in reg:RootIds() do
 		local root = reg:Root(rootId) :: Instance
@@ -100,53 +104,121 @@ local function serialize(list: { Instance }): (boolean, any)
 	return pcall(SerializationService.SerializeInstancesAsync, SerializationService, list)
 end
 
--- Serializes every group into base64 parts and fills manifest.chunks.
--- One bad instance must not sink the snapshot: a failing group is retried
--- member by member and the failures are reported through `skipped`.
--- Returns nil when `cancelled` turns true midway.
+-- Serializes instance groups, compressed script CRDT states, and bounded
+-- Terrain voxel chunks into server parts. Empty Terrain chunks are described
+-- implicitly by the manifest bounds and need no upload after the restore box
+-- has been cleared. One bad instance is retried member-by-member; Terrain or
+-- text snapshot errors abort instead of silently losing collaborative state.
+-- Returns nil when cancelled, plus the exact Terrain fingerprints used as the
+-- baseline for the live scanner.
 function Snapshot.Pack(
 	manifest: Types.Manifest,
 	groups: { Group },
 	cancelled: () -> boolean,
 	skipped: (inst: Instance, reason: string) -> (),
-	progress: Progress?
-): { string }?
+	progress: Progress?,
+	textStates: { [string]: buffer }?
+): ({ string }?, { [string]: string }?)
 	local parts: { string } = {}
-	local function addChunk(rootId: string, raw: buffer)
+	local terrainHashes: { [string]: string } = {}
+	local textCount = 0
+	for _ in textStates or {} do
+		textCount += 1
+	end
+	local terrainCoords: { TerrainSync.Coord } = {}
+	if manifest.terrain then
+		local bounds, err = TerrainSync.FromWire(manifest.terrain.bounds)
+		if not bounds then
+			error("invalid Terrain snapshot bounds: " .. tostring(err), 0)
+		end
+		terrainCoords = TerrainSync.Chunks(bounds :: TerrainSync.Bounds)
+	end
+	local totalWork = #groups + textCount + #terrainCoords
+	local completed = 0
+
+	local function addBlob(raw: buffer): Types.BlobInfo
 		local text, compressed = Codec.Pack(raw)
 		local first = #parts
 		for pos = 1, #text, PART_CHARS do
 			table.insert(parts, string.sub(text, pos, pos + PART_CHARS - 1))
 		end
+		return { first = first, n = #parts - first, z = if compressed then 1 else 0 }
+	end
+
+	local function addInstanceChunk(rootId: string, raw: buffer)
+		local blob = addBlob(raw)
 		table.insert(manifest.chunks, {
 			root = rootId,
-			first = first,
-			n = #parts - first,
-			z = if compressed then 1 else 0,
+			first = blob.first,
+			n = blob.n,
+			z = blob.z,
 		})
 	end
-	for index, group in groups do
+
+	for _, group in groups do
 		if cancelled() then
-			return nil
+			return nil, nil
 		end
 		local ok, raw = serialize(group.list)
 		if ok then
-			addChunk(group.root, raw)
+			addInstanceChunk(group.root, raw)
 		else
 			for _, inst in group.list do
 				local oneOk, one = serialize({ inst })
 				if oneOk then
-					addChunk(group.root, one)
+					addInstanceChunk(group.root, one)
 				else
 					skipped(inst, tostring(one))
 				end
 			end
 		end
+		completed += 1
 		if progress then
-			progress("pack", index, #groups)
+			progress("pack", completed, math.max(1, totalWork))
 		end
 	end
-	return parts
+
+	manifest.texts = {}
+	for id, raw in textStates or {} do
+		if cancelled() then
+			return nil, nil
+		end
+		manifest.texts[id] = addBlob(raw)
+		completed += 1
+		if progress then
+			progress("pack", completed, math.max(1, totalWork))
+		end
+	end
+
+	if manifest.terrain then
+		local terrain = game:GetService("Workspace").Terrain
+		for _, coord in terrainCoords do
+			if cancelled() then
+				return nil, nil
+			end
+			local raw, occupied = TerrainSync.ReadChunk(terrain, coord)
+			terrainHashes[coord.key] = TerrainSync.Fingerprint(raw)
+			if occupied then
+				local blob = addBlob(raw)
+				table.insert(manifest.terrain.chunks, {
+					x = coord.x,
+					y = coord.y,
+					z = coord.z,
+					sx = coord.sx,
+					sy = coord.sy,
+					sz = coord.sz,
+					first = blob.first,
+					n = blob.n,
+					zstd = blob.z,
+				})
+			end
+			completed += 1
+			if progress and completed % 4 == 0 then
+				progress("pack", completed, math.max(1, totalWork))
+			end
+		end
+	end
+	return parts, terrainHashes
 end
 
 -- Uploads a packed snapshot taken at `base`. Returns "sent", "current" (the
@@ -196,11 +268,11 @@ function Snapshot.FetchHeader(net: Net.Net): Types.SnapshotHeader
 	return reply
 end
 
--- Downloads and decodes one chunk. Returns nil when the server replaced the
--- snapshot meanwhile (the caller restarts the join); errors on anything else.
-function Snapshot.FetchChunk(net: Net.Net, snapRev: number, chunk: Types.ChunkInfo): buffer?
+-- Downloads and decodes a part range. Returns nil when the server replaced
+-- the snapshot meanwhile; errors on any other failed request.
+function Snapshot.FetchBlob(net: Net.Net, snapRev: number, first: number, count: number, compressed: boolean): buffer?
 	local parts: { string } = {}
-	for i = chunk.first, chunk.first + chunk.n - 1 do
+	for i = first, first + count - 1 do
 		local ok, status, text = net:Request("GET", ("/snap/chunk?i=%d&rev=%d"):format(i, snapRev))
 		if not ok then
 			if status == 409 then
@@ -210,7 +282,11 @@ function Snapshot.FetchChunk(net: Net.Net, snapRev: number, chunk: Types.ChunkIn
 		end
 		table.insert(parts, text)
 	end
-	return Codec.Unpack(table.concat(parts), chunk.z == 1)
+	return Codec.Unpack(table.concat(parts), compressed)
+end
+
+function Snapshot.FetchChunk(net: Net.Net, snapRev: number, chunk: Types.ChunkInfo): buffer?
+	return Snapshot.FetchBlob(net, snapRev, chunk.first, chunk.n, chunk.z == 1)
 end
 
 return Snapshot
