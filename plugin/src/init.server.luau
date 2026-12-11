@@ -41,6 +41,7 @@ local ui = Ui.new(widget, {
 	url = savedField("url", "127.0.0.1:7878"),
 	key = savedField("key", ""),
 	name = savedField("name", ""),
+	terrainBounds = savedField("terrainBounds", "-512,-128,-512,512,256,512"),
 })
 
 local session: Session.Session? = nil
@@ -93,7 +94,7 @@ ui.OnConnect = function(input: Ui.Fields)
 		Confirm = function(text)
 			return ui:Confirm(text)
 		end,
-	})
+	}, input.terrainBounds)
 	session = created
 	created:Start()
 end
@@ -103,6 +104,20 @@ ui.OnDisconnect = stopSession
 ui.OnSnapshot = function()
 	if session then
 		session:UploadSnapshot()
+	end
+end
+
+ui.OnUpdateTerrain = function()
+	local current = session
+	if current then
+		local started = current:UpdateTerrain(function(busy: boolean)
+			if session == current then
+				ui:SetTerrainUpdateBusy(busy)
+			end
+		end)
+		if not started then
+			ui:SetTerrainUpdateBusy(false)
+		end
 	end
 end
 
