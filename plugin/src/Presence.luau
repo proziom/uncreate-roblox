@@ -63,6 +63,7 @@ export type Presence = typeof(setmetatable(
 	{} :: {
 		_net: Net.Net,
 		_clientId: () -> number,
+		_onPeers: (peers: { Types.Peer }) -> (),
 		_gen: number,
 		_folder: Folder?,
 		_markers: { [number]: Marker },
@@ -72,10 +73,15 @@ export type Presence = typeof(setmetatable(
 	Presence
 ))
 
-function Presence.new(net: Net.Net, clientId: () -> number): Presence
+function Presence.new(
+	net: Net.Net,
+	clientId: () -> number,
+	onPeers: (peers: { Types.Peer }) -> ()
+): Presence
 	return setmetatable({
 		_net = net,
 		_clientId = clientId,
+		_onPeers = onPeers,
 		_gen = 0,
 		_folder = nil,
 		_markers = {},
@@ -138,18 +144,20 @@ function Presence._tickLoop(self: Presence, gen: number)
 	local lastSent = ""
 	while self._gen == gen do
 		local camera = Workspace.CurrentCamera
-		local mine = if camera then encodeCamera(camera.CFrame) else ""
-		if mine ~= lastSent then
+		local body = if camera then encodeCamera(camera.CFrame) else ""
+		if body ~= lastSent then
 			self._activeUntil = os.clock() + ACTIVE_FOR
 		end
 		if self._net:RecentRequests() < BUDGET_LIMIT then
-			local ok, reply = self._net:Json("POST", "/presence?client=" .. self._clientId(), mine)
+			local ok, reply = self._net:Json("POST", "/presence?client=" .. self._clientId(), body)
 			if self._gen ~= gen then
 				break
 			end
 			if ok then
-				lastSent = mine
-				self:_sync(reply.peers or {})
+				lastSent = body
+				local peers = reply.peers or {}
+				self:_sync(peers)
+				self._onPeers(peers)
 			end
 		end
 		task.wait(if os.clock() < self._activeUntil then TICK_ACTIVE else TICK_IDLE)
