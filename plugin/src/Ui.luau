@@ -14,7 +14,7 @@ local Types = require(script.Parent.Types)
 local Ui = {}
 Ui.__index = Ui
 
-export type Fields = { url: string, key: string, name: string }
+export type Fields = { url: string, key: string, name: string, terrainBounds: string }
 
 type Themed = { inst: GuiObject, prop: string, color: Enum.StudioStyleGuideColor }
 
@@ -23,15 +23,20 @@ export type Ui = typeof(setmetatable(
 		OnConnect: (fields: Fields) -> (),
 		OnDisconnect: () -> (),
 		OnSnapshot: () -> (),
+		OnUpdateTerrain: () -> (),
 		_widget: DockWidgetPluginGui,
 		_root: ScrollingFrame,
 		_order: number, -- LayoutOrder of the next element added to _root
 		_url: TextBox,
 		_key: TextBox,
 		_name: TextBox,
+		_terrainBounds: TextBox,
 		_connect: TextButton,
 		_snapshot: TextButton,
+		_updateTerrain: TextButton,
+		_updateTerrainBusy: boolean,
 		_status: TextLabel,
+		_statusKind: Types.Status,
 		_peers: TextLabel,
 		_log: ScrollingFrame,
 		_logLines: { TextLabel }, -- oldest first, at most MAX_LOG_LINES
@@ -88,6 +93,9 @@ function Ui.new(widget: DockWidgetPluginGui, initial: Fields): Ui
 	self.OnConnect = function(_: Fields) end
 	self.OnDisconnect = function() end
 	self.OnSnapshot = function() end
+	self.OnUpdateTerrain = function() end
+	self._updateTerrainBusy = false
+	self._statusKind = "Idle"
 	self._widget = widget
 	self._order = 0
 	self._logLines = {}
@@ -181,6 +189,7 @@ function Ui._build(self: Ui, initial: Fields)
 	self._url = self:_field(Strings.FieldServer, initial.url, Strings.FieldServerHint)
 	self._key = self:_field(Strings.FieldKey, initial.key, Strings.FieldKeyHint)
 	self._name = self:_field(Strings.FieldName, initial.name, Strings.FieldNameHint)
+	self._terrainBounds = self:_field(Strings.FieldTerrainBounds, initial.terrainBounds, Strings.FieldTerrainBoundsHint)
 
 	self._status = make("TextLabel", {
 		Size = UDim2.new(1, 0, 0, 0),
@@ -209,6 +218,13 @@ function Ui._build(self: Ui, initial: Fields)
 	self._snapshot.Visible = false
 	self._snapshot.Activated:Connect(function()
 		self.OnSnapshot()
+	end)
+	self._updateTerrain = self:_button(Strings.UpdateTerrain)
+	self._updateTerrain.Visible = false
+	self._updateTerrain.Active = false
+	self._updateTerrain.AutoButtonColor = false
+	self._updateTerrain.Activated:Connect(function()
+		self.OnUpdateTerrain()
 	end)
 
 	self._peers = self:_label(Strings.OnlineNone)
@@ -288,14 +304,31 @@ function Ui.RefreshTheme(self: Ui)
 end
 
 function Ui.Fields(self: Ui): Fields
-	return { url = self._url.Text, key = self._key.Text, name = self._name.Text }
+	return {
+		url = self._url.Text,
+		key = self._key.Text,
+		name = self._name.Text,
+		terrainBounds = self._terrainBounds.Text,
+	}
+end
+
+function Ui._refreshTerrainButton(self: Ui)
+	local enabled = self._connected and self._statusKind == "Live" and not self._updateTerrainBusy
+	self._updateTerrain.Active = enabled
+	self._updateTerrain.AutoButtonColor = enabled
 end
 
 function Ui.SetConnected(self: Ui, connected: boolean)
 	self._connected = connected
 	self._connect.Text = if connected then Strings.Disconnect else Strings.Connect
 	self._snapshot.Visible = connected
-	for _, box in { self._url, self._key, self._name } do
+	self._updateTerrain.Visible = connected
+	if not connected then
+		self._updateTerrainBusy = false
+		self._updateTerrain.Text = Strings.UpdateTerrain
+	end
+	self:_refreshTerrainButton()
+	for _, box in { self._url, self._key, self._name, self._terrainBounds } do
 		box.TextEditable = not connected
 	end
 	if not connected then
@@ -304,8 +337,16 @@ function Ui.SetConnected(self: Ui, connected: boolean)
 end
 
 function Ui.SetStatus(self: Ui, status: Types.Status, text: string)
+	self._statusKind = status
 	self._status.Text = "● " .. text
 	self._status.TextColor3 = STATUS_COLORS[status]
+	self:_refreshTerrainButton()
+end
+
+function Ui.SetTerrainUpdateBusy(self: Ui, busy: boolean)
+	self._updateTerrainBusy = busy
+	self._updateTerrain.Text = if busy then Strings.UpdatingTerrain else Strings.UpdateTerrain
+	self:_refreshTerrainButton()
 end
 
 local function escapeRich(text: string): string
