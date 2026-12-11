@@ -54,6 +54,7 @@ local function loadSession(game)
 		UDim2 = mock.UDim2,
 		TweenInfo = mock.TweenInfo,
 		Vector2 = mock.Vector2,
+		Region3 = mock.Region3,
 		Enum = mock.Enum,
 	}
 	return req({ __module = "Session" })
@@ -80,7 +81,13 @@ local function waitUntil(cond, timeout)
 	return cond()
 end
 
+local function serverRev()
+	local r = net.request({ url = "http://" .. URL .. "/status", headers = { ["X-Key"] = KEY } })
+	return serde.decode("json", r.body).rev
+end
+
 local ROOTS = { "Workspace", "Lighting", "ReplicatedStorage", "ServerScriptService", "StarterPlayer" }
+local TERRAIN_BOUNDS = "0,0,0,128,64,128" -- exactly one 32×16×32 voxel chunk
 
 -- Canonical text of everything sync should make identical, ids included.
 local function dump(game)
@@ -169,7 +176,7 @@ local function connect(game, name)
 		Confirm = function()
 			return true
 		end,
-	})
+	}, TERRAIN_BOUNDS)
 	session:Start()
 	state.session = session
 	return state
@@ -192,6 +199,7 @@ print("1. host uploads a place")
 local gameA = mock.newGame("A")
 do
 	local ws = gameA:GetService("Workspace")
+	ws.Terrain:SetCell(0, 0, 0, mock.Enum.Material.Grass, 1, 0)
 	local map = Instance.new("Model", ws)
 	map.Name = "Map"
 	for i = 1, 30 do
@@ -224,6 +232,7 @@ end, 15), "A is live as host")
 print("2. joiner replaces its place with the project")
 local gameB = mock.newGame("B")
 Instance.new("Part", gameB:GetService("Workspace")).Name = "Baseplate"
+gameB:GetService("Workspace").Terrain:SetCell(2, 0, 0, mock.Enum.Material.Air, 0, 1) -- pre-existing local water
 local B = connect(gameB, "Bob")
 check(waitUntil(function()
 	return B.status == "Live"
@@ -232,6 +241,32 @@ converge(gameA, gameB, "B matches A after join")
 check(gameB:GetService("Workspace"):FindFirstChild("Baseplate") == nil, "B's own content was replaced")
 check(gameB:GetService("ReplicatedStorage").PointsAtP1.Value == gameB:GetService("Workspace").Map.P1, "cross-root reference restored")
 check(gameB:GetService("Lighting").ClockTime == 6, "service property synced")
+local terrainB = gameB:GetService("Workspace").Terrain
+local materialB, solidB, liquidB = terrainB:GetCell(0, 0, 0)
+check(materialB == mock.Enum.Material.Grass and solidB == 1 and liquidB == 0, "Terrain snapshot restores voxel channels")
+local waterMaterial, waterSolid, waterLiquid = terrainB:GetCell(2, 0, 0)
+check(waterMaterial == mock.Enum.Material.Air and waterSolid == 0 and waterLiquid == 0,
+	"snapshot clearing removes pre-existing liquid voxels too")
+
+print("2c. Terrain updates are manual and converge")
+terrainB:SetCell(1, 0, 0, mock.Enum.Material.Sand, 0.625, 0.25)
+task.wait(0.4)
+local beforeUpdateMaterial = gameA:GetService("Workspace").Terrain:GetCell(1, 0, 0)
+check(beforeUpdateMaterial == mock.Enum.Material.Air, "Terrain is not polled in the background")
+check(B.session:UpdateTerrain(), "Update Terrain starts a manual scan")
+check(waitUntil(function()
+	local material, solid, liquid = gameA:GetService("Workspace").Terrain:GetCell(1, 0, 0)
+	return material == mock.Enum.Material.Sand and solid == 0.625 and liquid == 0.25
+end, 10), "manual Terrain update reaches A")
+terrainB:SetCell(1, 0, 0, mock.Enum.Material.Air, 0, 0)
+task.wait(0.4)
+local beforeDeleteUpdate = gameA:GetService("Workspace").Terrain:GetCell(1, 0, 0)
+check(beforeDeleteUpdate == mock.Enum.Material.Sand, "Terrain deletion waits for manual update")
+check(B.session:UpdateTerrain(), "second manual Terrain scan starts")
+check(waitUntil(function()
+	local material, solid, liquid = gameA:GetService("Workspace").Terrain:GetCell(1, 0, 0)
+	return material == mock.Enum.Material.Air and solid == 0 and liquid == 0
+end, 10), "manual Terrain deletion reaches A")
 
 print("2b. flying heads: B sees where A's camera is")
 gameA:GetService("Workspace").CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(50, 20, -30), Vector3.new(0, 0, 0))
@@ -283,6 +318,44 @@ mapB.P5.Anchored = true
 mapB.P4:SetAttribute("Health", nil)
 gameB:GetService("Lighting").ClockTime = 20
 converge(gameA, gameB, "edits from B reach A")
+
+-------------------------------------------------------------------------------
+print("3c. open scripts share concurrent text edits")
+local scriptA = gameA:GetService("ServerScriptService").Main
+local scriptB = gameB:GetService("ServerScriptService").Main
+local docA = mock.openScriptDocument(gameA, scriptA)
+local docB = mock.openScriptDocument(gameB, scriptB)
+task.wait(0.2)
+check(docA:GetText() == docB:GetText(), "both open documents start from the same CRDT state")
+local textRev = serverRev()
+mock.editScriptDocument(docA, "abc")
+check(waitUntil(function()
+	return docA:GetText() == "abc" and docB:GetText() == "abc"
+end, 10), "whole-document replacement syncs through the text CRDT")
+-- Two inserts at the same anchor happen before either poll can deliver the
+-- other's operation; both characters must survive in the deterministic order.
+mock.editScriptDocument(docA, "aXbc", {
+	{ range = { start = { line = 1, character = 2 }, ["end"] = { line = 1, character = 2 } }, text = "X" },
+})
+mock.editScriptDocument(docB, "aYbc", {
+	{ range = { start = { line = 1, character = 2 }, ["end"] = { line = 1, character = 2 } }, text = "Y" },
+})
+check(waitUntil(function()
+	return docA:GetText() == docB:GetText() and string.find(docA:GetText(), "X", 1, true) ~= nil
+		and string.find(docA:GetText(), "Y", 1, true) ~= nil
+end, 12), "concurrent same-position script inserts converge without losing either edit")
+mock.editScriptDocument(docA, "print('Привет 🙂')")
+check(waitUntil(function()
+	return docA:GetText() == "print('Привет 🙂')" and docB:GetText() == docA:GetText()
+end, 10), "UTF-8 text replacements preserve multibyte codepoint boundaries")
+check(serverRev() > textRev, "script text edits are logged in the shared operation log")
+mock.closeScriptDocument(docB)
+mock.closeScriptDocument(docA)
+if process.env.UNCREATE_STOP_AFTER_TEXT == "1" then
+	A.session:Stop()
+	B.session:Stop()
+	return -- fast focused run for text/terrain/protocol debugging
+end
 
 -------------------------------------------------------------------------------
 print("3b. tags")
@@ -356,10 +429,6 @@ local _ = before
 
 -------------------------------------------------------------------------------
 print("7b. no echo loops: an idle project produces no traffic")
-local function serverRev()
-	local r = net.request({ url = "http://" .. URL .. "/status", headers = { ["X-Key"] = KEY } })
-	return serde.decode("json", r.body).rev
-end
 task.wait(0.5)
 local revIdle = serverRev()
 task.wait(1.5)
@@ -417,10 +486,81 @@ check(waitUntil(function()
 	return D.status == "Live"
 end, 15), "D is live")
 converge(gameA, gameD, "joiner after compaction matches")
+local terrainD = gameD:GetService("Workspace").Terrain
+local finalMaterial, finalSolid, finalLiquid = terrainD:GetCell(0, 0, 0)
+local emptyMaterial, emptySolid, emptyLiquid = terrainD:GetCell(1, 0, 0)
+check(finalMaterial == mock.Enum.Material.Grass and finalSolid == 1 and finalLiquid == 0
+	and emptyMaterial == mock.Enum.Material.Air and emptySolid == 0 and emptyLiquid == 0,
+	"compacted Terrain snapshot restores occupied and empty voxels")
 converge(gameC, gameD, "all four places agree")
 check(A.peers ~= nil and #A.peers == 4, "presence lists 4 people")
 
-for _, s in { A, B, C, D } do
+-------------------------------------------------------------------------------
+print("9. starting a play test clears local documents and remote presence")
+gameA:GetService("RunService")._isEdit = false
+check(waitUntil(function()
+	return A.status == "Idle" and A.session:ClientId() == 0
+end, 5), "Studio leaving Edit mode stops the session and clears local state")
+check(waitUntil(function()
+	for _, peer in B.peers or {} do
+		if peer.name == "Alice" then
+			return false
+		end
+	end
+	return true
+end, 5), "play-test start removes Alice from remote presence")
+
+-------------------------------------------------------------------------------
+print("9b. resync protects unsent local edits")
+local recoveryGame = mock.newGame("Recovery")
+local R = connect(recoveryGame, "Recovery")
+check(waitUntil(function()
+	return R.status == "Live"
+end, 15), "recovery client joins before local edits")
+local recoveryScript = recoveryGame:GetService("ServerScriptService"):FindFirstChild("Main")
+assert(recoveryScript ~= nil)
+R.session:_captureText(recoveryScript, "print('local recovery copy')", nil)
+local recoveryPart = Instance.new("Part", recoveryGame:GetService("Workspace"))
+recoveryPart.Name = "PreservedLocalEdit"
+R.session._added[recoveryPart] = true
+R.session:_resync(R.session._gen, "test pending edit")
+check(R.status == "Error" and R.session:ClientId() == 0, "pending edits stop automatic destructive resync")
+check(recoveryPart.Parent == recoveryGame:GetService("Workspace"), "unsent instance edit remains in the local place")
+check(recoveryScript.Source == "print('local recovery copy')", "unsent open-script CRDT text is saved back to Source")
+
+-------------------------------------------------------------------------------
+print("10. a malformed remote batch must pause, not skip, its revision")
+local stableRev = serverRev()
+check(waitUntil(function()
+	return B.session._appliedRev >= stableRev and C.session._appliedRev >= stableRev and D.session._appliedRev >= stableRev
+end, 5), "live peers are caught up before fault injection")
+stableRev = serverRev()
+local badHelloResponse = net.request({
+	url = "http://" .. URL .. "/hello?name=BrokenBatch",
+	method = "POST",
+	headers = { ["X-Key"] = KEY },
+	body = "",
+})
+local badHello = serde.decode("json", badHelloResponse.body)
+local badId = badHello.client
+local badBatchResponse = net.request({
+	url = ("http://%s/ops?client=%d"):format(URL, badId),
+	method = "POST",
+	headers = { ["X-Key"] = KEY, ["Content-Type"] = "application/json" },
+	body = '[{"t":"unknown"}]',
+})
+check(badBatchResponse.body ~= nil and serverRev() == stableRev + 1, "fault injection batch reaches the relay")
+check(waitUntil(function()
+	return B.status == "Error" and B.session._appliedRev == stableRev
+end, 5), "client reports the bad revision without acknowledging past it")
+net.request({
+	url = ("http://%s/bye?client=%d"):format(URL, badId),
+	method = "POST",
+	headers = { ["X-Key"] = KEY },
+	body = "",
+})
+
+for _, s in { A, B, C, D, R } do
 	s.session:Stop()
 end
 end
