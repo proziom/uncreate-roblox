@@ -45,6 +45,7 @@ def main():
         ha = a.req("POST", "/hello?name=%D0%92%D0%B0%D1%81%D1%8F", b"")  # "Вася" url-encoded
         hb = b.req("POST", "/hello?name=Lan", b"")
         assert ha["rev"] == 0 and not ha["hasSnap"], ha
+        assert ha["proto"] == 2 and hb["proto"] == 2, (ha, hb)
         ida, idb = ha["client"], hb["client"]
 
         # host uploads a snapshot at base 0
@@ -76,12 +77,23 @@ def main():
         assert {p["name"] for p in r["peers"]} == {"Вася", "Lan"}, r["peers"]
 
         # presence: camera stored in memory, returned to everyone, junk refused
-        pr = b.req("POST", f"/presence?client={idb}", b"[1.5,2,-3,0,0,-1]")
-        cams = {p["name"]: p.get("cam") for p in pr["peers"]}
-        assert cams["Lan"] == [1.5, 2, -3, 0, 0, -1] and cams["Вася"] is None, cams
+        presence = b"[1.5,2,-3,0,0,-1]\nscript-a|3|7|3|2\nmod_2|20|1|19|9"
+        pr = b.req("POST", f"/presence?client={idb}", presence)
+        peers = {p["name"]: p for p in pr["peers"]}
+        assert peers["Lan"]["cam"] == [1.5, 2, -3, 0, 0, -1] and "cam" not in peers["Вася"], peers
+        assert peers["Lan"]["cursors"] == [
+            {"script": "script-a", "line": 3, "character": 7, "anchorLine": 3, "anchorCharacter": 2},
+            {"script": "mod_2", "line": 20, "character": 1, "anchorLine": 19, "anchorCharacter": 9},
+        ], peers["Lan"]
         b.req("POST", f"/presence?client={idb}", b'["<script>"]')
         pr = a.req("POST", f"/presence?client={ida}", b"")
-        assert {p["name"]: p.get("cam") for p in pr["peers"]}["Lan"] == [1.5, 2, -3, 0, 0, -1], pr
+        lan = {p["name"]: p for p in pr["peers"]}["Lan"]
+        assert lan["cam"] == [1.5, 2, -3, 0, 0, -1] and len(lan["cursors"]) == 2, lan
+        # A valid legacy camera-only body explicitly clears script cursors.
+        b.req("POST", f"/presence?client={idb}", b"[1.5,2,-3,0,0,-1]")
+        pr = a.req("POST", f"/presence?client={ida}", b"")
+        lan = {p["name"]: p for p in pr["peers"]}["Lan"]
+        assert lan["cam"] == [1.5, 2, -3, 0, 0, -1] and lan.get("cursors", []) == [], lan
         a.req("POST", "/presence?client=999", b"[]", expect=409)
         # bye: a client that leaves disappears from presence at once
         hx = Client().req("POST", "/hello?name=Ghost", b"")
@@ -137,6 +149,10 @@ def main():
         assert r.get("resync") is True, r
 
         a.req("POST", f"/ops?client={ida}", b'[{"t":"del","id":"q"}]')
+        # Allocate an id after compaction, but do not put it in ops.log. It
+        # still must not be reused after restart: text snapshots can contain
+        # this id as a CRDT author even when the log no longer does.
+        unused_id = a.req("POST", "/hello?name=Unused", b"")["client"]
         # same-rev re-upload is refused
         b.req("POST", f"/snap/begin?client={idb}&base={last}", b"", expect=409)
     finally:
@@ -151,6 +167,7 @@ def main():
         st = c.req("GET", "/status")
         assert st["rev"] == last + 1 and st["snapRev"] == last and st["batches"] == 1, st
         idc = c.req("POST", "/hello?name=again", b"")["client"]
+        assert idc > unused_id, ("client id was reused after compaction/restart", unused_id, idc)
         r = c.req("GET", f"/poll?client={idc}&since={last}&wait=0")
         assert r["b"][0]["o"][0]["t"] == "del", r
         assert c.req("GET", f"/snap/chunk?i=0") == b"WFla"
@@ -180,6 +197,29 @@ def main():
     try:
         st = Client().req("GET", "/status")
         assert st["batches"] == 1, st
+
+        # A failed metadata promotion must leave the previous snapshot and log
+        # authoritative; retrying the upload should then commit normally.
+        uploader = Client()
+        uploader_id = uploader.req("POST", "/hello?name=SnapshotRetry", b"")["client"]
+        base = st["rev"]
+        assert base > st["snapRev"], st
+        token = uploader.req("POST", f"/snap/begin?client={uploader_id}&base={base}", b"")["token"]
+        uploader.req("POST", f"/snap/part?token={token}&i=0", b"TkVX")
+        os.mkdir(os.path.join(DATA, "meta.txt.tmp"))
+        uploader.req("POST", f"/snap/commit?token={token}&chunks=1", b'{"v":1}', expect=500)
+        os.rmdir(os.path.join(DATA, "meta.txt.tmp"))
+        after_failure = uploader.req("GET", "/status")
+        assert after_failure["snapRev"] == st["snapRev"] and after_failure["logStart"] == st["logStart"] \
+            and after_failure["batches"] == st["batches"], after_failure
+        assert uploader.req("GET", f"/snap/chunk?i=0&rev={st['snapRev']}") == b"WFla"
+
+        token = uploader.req("POST", f"/snap/begin?client={uploader_id}&base={base}", b"")["token"]
+        uploader.req("POST", f"/snap/part?token={token}&i=0", b"TkVX")
+        uploader.req("POST", f"/snap/commit?token={token}&chunks=1", b'{"v":1}')
+        after_retry = uploader.req("GET", "/status")
+        assert after_retry["snapRev"] == base and after_retry["hasSnap"], after_retry
+        assert not os.path.exists(os.path.join(DATA, f"snap_{st['snapRev']}")), "old snapshot dir must be deleted after successful commit"
     finally:
         srv.terminate()
         srv.communicate(timeout=5)
