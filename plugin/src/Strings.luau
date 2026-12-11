@@ -18,9 +18,13 @@ return {
 	FieldKeyHint = "server password",
 	FieldName = "Your name",
 	FieldNameHint = "shown to your teammates",
+	FieldTerrainBounds = "Terrain bounds (studs): minX,minY,minZ,maxX,maxY,maxZ",
+	FieldTerrainBoundsHint = "-512,-128,-512,512,256,512",
 	Connect = "Connect",
 	Disconnect = "Disconnect",
 	SaveSnapshot = "Save snapshot to server",
+	UpdateTerrain = "Update Terrain",
+	UpdatingTerrain = "Updating Terrain…",
 	Log = "Log",
 	Yes = "Yes",
 	Cancel = "Cancel",
@@ -39,6 +43,8 @@ return {
 	StatusPacking = "Snapshot: packing %d/%d", -- group, groups
 	StatusUploading = "Snapshot: uploading %d/%d", -- part, parts
 	StatusReconnecting = "Connection lost, reconnecting…",
+	StatusApplyBlocked = "Sync paused at rev %d (remote change could not be applied)", -- revision
+	StatusResyncPending = "Sync stopped; local edits were preserved. Save before reconnecting.",
 
 	-- Questions
 	ConfirmHost = "This server is empty. Make the CURRENT place the project on the server?",
@@ -64,12 +70,20 @@ return {
 	LogUnsyncable = "%s.%s (%s) can't be synced; skipping it", -- class, property, type
 	LogSerializeFailed = "Could not serialize %s: %s", -- path, reason
 	LogResync = "Full resync: %s", -- reason
+	LogResyncPending = "Automatic resync stopped to protect unsent local edits. Save this place before reconnecting.",
 	LogResyncHistoryLost = "the server lost part of its history",
 	LogResyncCompacted = "the server's history was compacted past our revision",
 	LogApplyFailed = "Could not apply a change: %s", -- reason
+	LogTextSkipped = "Could not enable collaborative text for %s: %s", -- script, reason
 	LogRestored = "Connection restored",
 	LogSnapshotFailed = "Snapshot not uploaded: %s", -- reason
 	LogSnapshotDone = "Snapshot @%d uploaded: %d objects, %.1f MB, %.1f s", -- rev, objects, MB, seconds
 	LogSnapshotSkipped = "Left out of the snapshot: %s (%s)", -- path, reason
 	LogSnapshotCurrent = "The server's snapshot is already up to date",
+	LogTerrainLegacy = "This server snapshot has no Terrain baseline; press Update Terrain to publish the configured bounds.",
+	LogTerrainUpdateStarted = "Manual Terrain update started for %d chunks.",
+	LogTerrainUpdateDone = "Terrain scan finished (%d chunks); changed chunks are queued for sync.",
+	LogTerrainUpdateFailed = "Terrain update failed: %s",
+	LogTerrainUpdateBusy = "Terrain update cannot start while another scan or snapshot is active.",
+	LogTerrainNoChunks = "There are no Terrain chunks in the configured bounds.",
 }
